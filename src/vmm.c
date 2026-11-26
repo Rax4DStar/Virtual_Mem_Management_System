@@ -720,6 +720,89 @@ bool vmm_mmap_shared(Process *source, uint64_t source_va,
 	return true;
 }
 
+static bool page_range_valid(uint64_t start_va, size_t page_count) {
+	if (page_count == 0 || start_va % page_size != 0) return false;
+	uint64_t last_page = (uint64_t)(page_count - 1);
+	return last_page <= (UINT64_MAX - start_va) / page_size;
+}
+
+bool vmm_mmap_range(Process *process, uint64_t start_va, size_t page_count,
+		bool writable, bool executable, bool user_mode, bool global_page) {
+	if (!process || !process->root || !page_range_valid(start_va, page_count) ||
+		!register_process(process)) return false;
+
+	// Reject occupied pages before changing any of the requested range.
+	for (size_t i = 0; i < page_count; i++) {
+		uint64_t va = start_va + (uint64_t)i * page_size;
+		Page_Entry *pte = find_page_entry(process->root, va);
+		if (pte && pte->mapped) return false;
+	}
+
+	size_t mapped_pages = 0;
+	for (; mapped_pages < page_count; mapped_pages++) {
+		uint64_t va = start_va + (uint64_t)mapped_pages * page_size;
+		if (!vmm_mmap(process, va, writable, executable, user_mode, global_page)) {
+			while (mapped_pages > 0) {
+				mapped_pages--;
+				(void)vmm_munmap(process,
+					start_va + (uint64_t)mapped_pages * page_size);
+			}
+			return false;
+		}
+	}
+	return true;
+}
+
+bool vmm_munmap_range(Process *process, uint64_t start_va, size_t page_count) {
+	if (!process || !process->root || !page_range_valid(start_va, page_count)) {
+		return false;
+	}
+
+	// Validate the full range first so failure never leaves a partial unmap.
+	for (size_t i = 0; i < page_count; i++) {
+		Page_Entry *pte = find_page_entry(process->root,
+			start_va + (uint64_t)i * page_size);
+		if (!pte || !pte->mapped) return false;
+	}
+	for (size_t i = 0; i < page_count; i++) {
+		if (!vmm_munmap(process, start_va + (uint64_t)i * page_size)) return false;
+	}
+	return true;
+}
+
+bool vmm_mprotect_range(Process *process, uint64_t start_va, size_t page_count,
+		bool writable, bool executable, bool user_mode) {
+	if (!process || !process->root || !page_range_valid(start_va, page_count)) {
+		return false;
+	}
+
+	// Validate mappings and ensure a read-only shared backing is not made writable.
+	for (size_t i = 0; i < page_count; i++) {
+		Page_Entry *pte = find_page_entry(process->root,
+			start_va + (uint64_t)i * page_size);
+		if (!pte || !pte->mapped ||
+			(writable && pte->shared_page && !pte->shared_page->writable)) {
+			return false;
+		}
+	}
+
+	for (size_t i = 0; i < page_count; i++) {
+		Page_Entry *pte = find_page_entry(process->root,
+			start_va + (uint64_t)i * page_size);
+		if (pte->shared_page) {
+			pte->writeable = false;
+			pte->copy_on_write = writable && pte->shared_page->writable;
+		} else {
+			pte->writeable = writable;
+			pte->copy_on_write = false;
+		}
+		pte->executable = executable;
+		pte->user_mode = user_mode;
+		tlb_invalidate_vpn(pte->vpn);
+	}
+	return true;
+}
+
 static bool table_is_empty(Table_Node *table) {
 	return table->used_entries == 0;
 }

@@ -196,6 +196,12 @@ static void test_shared_memory_copy_on_write(void) {
 		mmu_ok, "translate source shared page");
 	check(source_pa == target_pa, "shared mappings refer to one physical frame");
 	check(vmm_switch_process(&target), "switch to target for a private write");
+	check(vmm_mprotect_range(&target, target_va, 1,
+		false, false, true), "temporarily protect the shared page as read-only");
+	check_mmu_result(mmu_write(target_va, changed, sizeof(changed), true),
+		mmu_fault_write_permission, "write protection blocks a COW mapping");
+	check(vmm_mprotect_range(&target, target_va, 1,
+		true, false, true), "restore write access without bypassing COW");
 	check_mmu_result(mmu_write(target_va, changed, sizeof(changed), true), mmu_ok,
 		"write to shared page triggers copy-on-write");
 	check_mmu_result(mmu_read(target_va, actual, sizeof(actual), true), mmu_ok,
@@ -311,6 +317,65 @@ static void test_mapping_lifecycle(void) {
 	check_mmu_result(mmu_write(va, data, sizeof(data), true), mmu_ok,
 		"write after mapping again");
 	check(vmm_munmap(&process, va), "unmap remapped page");
+	vmm_destroy_page_table(process.root, 4);
+	vmm_cleanup();
+}
+
+static void test_range_mapping_and_protection(void) {
+	vmm_init();
+	Process process;
+	start_process(&process, 30);
+	const uint64_t base = 0x60000000;
+	const size_t page_count = 3;
+	check(vmm_mmap_range(&process, base, page_count,
+		true, true, true, false), "map a range of pages");
+	const char value[] = "range data";
+	char result[sizeof(value)];
+	for (size_t i = 0; i < page_count; i++) {
+		uint64_t va = base + (uint64_t)i * page_size;
+		check_mmu_result(mmu_write(va, value, sizeof(value), true), mmu_ok,
+			"write to each range mapping");
+	}
+
+	check(vmm_mprotect_range(&process, base, page_count,
+		false, true, true), "make the range read-only");
+	check_mmu_result(mmu_write(base + page_size, value, sizeof(value), true),
+		mmu_fault_write_permission, "protection change invalidates cached write permission");
+	uint64_t physical_address;
+	check_mmu_result(mmu_translate(base + page_size, access_exec, true,
+		&physical_address), mmu_ok, "range protection enables executable access");
+
+	check(vmm_mprotect_range(&process, base, page_count,
+		true, false, false), "change permissions across the range");
+	check_mmu_result(mmu_write(base, value, sizeof(value), true), mmu_fault_privilege,
+		"range protection enforces kernel-only access");
+	check_mmu_result(mmu_write(base, value, sizeof(value), false), mmu_ok,
+		"kernel can write after protection change");
+	check(vmm_munmap_range(&process, base, page_count), "unmap the full range");
+	check_mmu_result(mmu_read(base, result, sizeof(result), true),
+		mmu_fault_unmapped, "range unmap removes every page");
+
+	// A conflict later in a map range must leave earlier free pages untouched.
+	uint64_t occupied_va = base + 5 * page_size;
+	check(vmm_mmap(&process, occupied_va, true, false, true, false),
+		"map page to create a range conflict");
+	check(!vmm_mmap_range(&process, occupied_va - page_size, 2,
+		true, false, true, false), "reject a range containing an existing mapping");
+	check_mmu_result(mmu_translate(occupied_va - page_size, access_read, true,
+		&physical_address), mmu_fault_unmapped,
+		"failed range map leaves earlier pages unmapped");
+	check(!vmm_munmap_range(&process, occupied_va - page_size, 2),
+		"reject a range unmap containing a missing page");
+	check_mmu_result(mmu_translate(occupied_va, access_read, true,
+		&physical_address), mmu_ok, "failed range unmap preserves existing pages");
+	check(!vmm_mmap_range(&process, base, 0, true, false, true, false),
+		"reject an empty range");
+	check(!vmm_mmap_range(&process, base + 1, 1, true, false, true, false),
+		"reject an unaligned range");
+	uint64_t last_page = UINT64_MAX & ~((uint64_t)page_size - 1);
+	check(!vmm_mmap_range(&process, last_page, 2, true, false, true, false),
+		"reject a range that wraps the virtual address space");
+	check(vmm_munmap(&process, occupied_va), "remove the remaining mapping");
 	vmm_destroy_page_table(process.root, 4);
 	vmm_cleanup();
 }
@@ -485,6 +550,7 @@ int main(void) {
 	run_case("shared backing survives swap and copy-on-write", test_shared_page_swap);
 	run_case("read, write, execute, and privilege permissions", test_permissions);
 	run_case("remap, unmap, and map again", test_mapping_lifecycle);
+	run_case("range mapping, unmapping, and protection", test_range_mapping_and_protection);
 	run_case("byte access across page boundary", test_cross_page_bytes);
 	run_case("statistics counters and reset", test_statistics_counters);
 	run_case("Clock second-chance replacement", test_clock_replacement);

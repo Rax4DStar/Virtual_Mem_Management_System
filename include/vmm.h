@@ -43,6 +43,10 @@ bool vmm_switch_process(Process *process);
 // global VA has one canonical owning mapping shared by every process.
 bool vmm_mmap(Process *process, uint64_t va, bool writable, bool executable,
               bool user_mode, bool global_page);
+// Map an aligned range of previously unmapped pages. The operation rolls back
+// pages it created if a later mapping fails.
+bool vmm_mmap_range(Process *process, uint64_t start_va, size_t page_count,
+		bool writable, bool executable, bool user_mode, bool global_page);
 // Map source_va into target_va using one backing page. Writable source pages
 // become copy-on-write in both processes until either process writes. The
 // source must be local, and target_va must not currently be mapped.
@@ -50,6 +54,12 @@ bool vmm_mmap_shared(Process *source, uint64_t source_va,
 		Process *target, uint64_t target_va);
 // Remove a mapping and release its resident frame, if it has one.
 bool vmm_munmap(Process *process, uint64_t va);
+// Unmap a range only when every page in it is mapped.
+bool vmm_munmap_range(Process *process, uint64_t start_va, size_t page_count);
+// Change write, execute, and user permissions on existing pages. COW mappings
+// remain copy-on-write when write access is enabled.
+bool vmm_mprotect_range(Process *process, uint64_t start_va, size_t page_count,
+		bool writable, bool executable, bool user_mode);
 // Copy bytes between a translated physical address and simulated memory.
 bool vmm_read_physical(uint64_t address, void *buffer, size_t size);
 bool vmm_write_physical(uint64_t address, const void *buffer, size_t size);
